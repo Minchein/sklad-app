@@ -93,6 +93,7 @@ async function phone(video, { settings = true } = {}) {
   const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, locale: 'ru-RU' });
   await ctx.route('https://api.github.com/**', github);
   const page = await ctx.newPage();
+  page.setDefaultTimeout(10000);
   page.errors = [];
   page.on('pageerror', (e) => page.errors.push(e.message));
   page.on('console', (m) => { if (m.type() === 'error' && !/Failed to load resource/.test(m.text())) page.errors.push(m.text()); });
@@ -105,6 +106,7 @@ const saved = (page) => page.getByText('Сохранено в базе').waitFor
 const shot = (page, name) => page.screenshot({ path: join(tmp, `screen-${name}.png`), fullPage: true });
 
 const boxA = await label('a', [['P/N', 'Code128', 'SMT1500I'], ['S/N', 'Code128', 'AS2134567890'], ['EAN', 'EAN13', '4006381333931']]);
+const boxC = await label('c', [['QTY', 'Code128', '3'], ['FROM', 'Code128', '2601011460009L'], ['TO', 'Code128', '2601011460011L'], ['EAN', 'EAN13', '6901102013018']]);
 const boxB = await label('b', [['S/N', 'Code39', 'CN0V7G2H']]);
 
 // 1. Настройка и приём в пустой репозиторий, несколько кодов на этикетке
@@ -189,7 +191,7 @@ assert.equal(journalOf().at(-1).comment, 'Разбит экран');
 await page.getByRole('button', { name: 'Поиск и остатки' }).click();
 await page.getByRole('button', { name: 'Все' }).last().click();
 await page.getByText('Найдено: 3').waitFor();
-await page.getByLabel('Серийный номер, город').fill('казань');
+await page.getByLabel('Серийный номер, модель').fill('казань');
 await page.getByText('Найдено: 1').waitFor();
 await page.locator('summary').click();
 await shot(page, 'stock');
@@ -252,6 +254,24 @@ for (const [format, text, buffer] of photos) {
   await page.getByRole('button', { name: `Убрать ${want}` }).waitFor({ timeout: 5000 }).catch(() => assert.fail(`${format} не прочитан`));
 }
 await shot(page, 'types');
+assert.deepEqual(page.errors, []);
+await browser.close();
+
+// 5. Коробка с диапазоном: модель, вид товара и все номера определяются сами
+({ page, browser } = await phone(boxC));
+await saved(page);
+await page.getByRole('button', { name: 'Принять товар' }).click();
+await page.getByRole('button', { name: 'Принять: 3 шт.' }).waitFor();
+await page.getByText('2601011460010L').waitFor();
+await shot(page, 'range');
+await page.getByRole('button', { name: 'Принять: 3 шт.' }).click();
+await page.getByText('Принято: 3 шт.').waitFor();
+await saved(page);
+assert.deepEqual(journalOf().slice(-3).map((o) => [o.type, o.model]), Array(3).fill(['ИБП', 'PT-1K-LCD']));
+assert.match(gh.commits[gh.head].files['sklad/README.md'], /\| PT-1K-LCD \| ИБП \| 3 \|/);
+await page.getByRole('button', { name: 'Поиск и остатки' }).click();
+await page.getByText('Найдено').waitFor();
+await shot(page, 'models');
 assert.deepEqual(page.errors, []);
 await browser.close();
 server.close();

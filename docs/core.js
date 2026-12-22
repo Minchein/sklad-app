@@ -1,14 +1,16 @@
 // Логика учёта без привязки к экрану и сети. Источник истины — журнал операций,
 // остатки всегда вычисляются из него.
 
+import { MODELS, parseKnownSerial } from './models.js';
+
 export const TYPES = ['ИБП', 'Монитор', 'Системный блок'];
 export const TYPES_PLURAL = { 'ИБП': 'ИБП', 'Монитор': 'Мониторы', 'Системный блок': 'Системные блоки' };
 export const KINDS = { accept: 'Приём', ship: 'Отгрузка', writeoff: 'Списание' };
 export const STATUS = { accept: 'На складе', ship: 'Отгружен', writeoff: 'Списан' };
 
 const KIND_BY_NAME = Object.fromEntries(Object.entries(KINDS).map(([k, v]) => [v, k]));
-const JOURNAL_HEADER = ['Дата', 'Операция', 'Тип', 'Серийный номер', 'Город', 'Клиент', 'Комментарий', 'Сотрудник', 'ID'];
-const ITEMS_HEADER = ['Серийный номер', 'Тип', 'Статус', 'Дата', 'Город', 'Клиент', 'Комментарий'];
+const JOURNAL_HEADER = ['Дата', 'Операция', 'Тип', 'Модель', 'Серийный номер', 'Город', 'Клиент', 'Комментарий', 'Сотрудник', 'ID'];
+const ITEMS_HEADER = ['Серийный номер', 'Тип', 'Модель', 'Статус', 'Дата', 'Город', 'Клиент', 'Комментарий'];
 
 const LOOKALIKES = { А: 'A', В: 'B', С: 'C', Е: 'E', Н: 'H', К: 'K', М: 'M', О: 'O', Р: 'P', Т: 'T', Х: 'X', У: 'Y' };
 
@@ -18,6 +20,32 @@ export function normalizeSerial(raw) {
     .replace(/[\u0000-\u001f\u007f\s]+/g, '')
     .toUpperCase()
     .replace(/[АВСЕНКМОРТХУ]/g, (c) => LOOKALIKES[c]);
+}
+
+/** Модель из справочника по магазинному штрихкоду или по серийному номеру. */
+export function findModel(serial, ean) {
+  const code = parseKnownSerial(serial)?.code;
+  return (ean && MODELS.find((m) => m.ean === ean)) || (code && MODELS.find((m) => m.code === code)) || null;
+}
+
+/** Служебные коды этикетки: магазинный EAN и количество штук в коробке. */
+export function labelInfo(codes) {
+  const only = (list) => (new Set(list).size === 1 ? list[0] : null);
+  return {
+    ean: only(codes.filter((c) => /^(EAN13|EAN8|UPC)/.test(c.format)).map((c) => c.text)),
+    quantity: Number(only(codes.filter((c) => c.format === 'Code128' && /^\d{1,3}$/.test(c.text)).map((c) => c.text))) || null,
+  };
+}
+
+/**
+ * Коробка с диапазоном номеров «первый → последний». Возвращает все номера, если
+ * диапазон совпал с количеством на этикетке, иначе null.
+ */
+export function expandRange(serials, quantity) {
+  if (serials.length !== 2 || !(quantity > 1)) return null;
+  const [a, b] = serials.map(parseKnownSerial).sort((x, y) => x?.number - y?.number);
+  if (!a || !b || a.prefix !== b.prefix || b.number - a.number + 1 !== quantity) return null;
+  return Array.from({ length: quantity }, (_, i) => a.build(a.number + i));
 }
 
 const LABELLED = /(?:^|[^A-Z0-9])(?:S\/N|SN|SERIAL(?:[ _-]?(?:NUMBER|NO))?)\.?(?:\s*[:=#]\s*|\s+)([A-Z0-9][A-Z0-9\-\/.]{3,39})/i;
@@ -47,6 +75,9 @@ export function readSerial({ text, format = '' }) {
   const s = normalizeSerial(raw);
   if (s.length < 4 || (/^ITF/i.test(format) && isGtin(s))) return null;
 
+  if (parseKnownSerial(s)) return { serial: s, score: 20, known: true };
+  if (MODELS.some((m) => m.model === s)) return null;
+
   let score = 0;
   if (s.length < 6) score -= 3;
   else if (s.length < 8) score -= 1;
@@ -60,7 +91,7 @@ export function readSerial({ text, format = '' }) {
   if (/^1P/.test(s)) score -= 4; // так помечают код детали
   if (MAC.test(s) && /[A-F:]/.test(s)) score -= 6;
   if (isGtin(s)) score -= 3;
-  return { serial: s, score };
+  return score <= -2 ? null : { serial: s, score }; // цвет («BLACK»), MAC-адрес и подобное
 }
 
 const shape = (s) => s.replace(/\d/g, '9').replace(/[A-Z]/g, 'A');
@@ -73,7 +104,8 @@ export function rankCodes(codes, known = []) {
     const r = readSerial(code);
     if (!r?.serial) continue;
     if (shapes.has(shape(r.serial))) r.score += 4;
-    if (code.aimed) r.score += 3; // человек навёл на этот код линию
+    r.aimed = !!code.aimed;
+    if (r.aimed) r.score += 3; // человек навёл на этот код линию
     if (!(best.get(r.serial)?.score >= r.score)) best.set(r.serial, r);
   }
   return [...best.values()].sort((a, b) => b.score - a.score);
@@ -109,20 +141,23 @@ export function parseCsv(text) {
 
 export function journalToCsv(ops) {
   return toCsv([JOURNAL_HEADER, ...ops.map((o) =>
-    [o.date, KINDS[o.kind], o.type, o.serial, o.city, o.client, o.comment, o.user, o.id])]);
+    [o.date, KINDS[o.kind], o.type, o.model, o.serial, o.city, o.client, o.comment, o.user, o.id])]);
 }
 
 export function csvToJournal(text) {
   const rows = parseCsv(text);
   if (!rows.length) return [];
-  if (rows[0].join() !== JOURNAL_HEADER.join()) {
-    throw new Error('Файл operations.csv изменён вручную: не совпадают заголовки столбцов');
+  const header = rows[0].join();
+  const old = header === JOURNAL_HEADER.filter((x) => x !== 'Модель').join(); // журнал первой версии, без модели
+  if (!old && header !== JOURNAL_HEADER.join()) {
+    throw new Error('Не удалось прочитать operations.csv: обновите приложение или проверьте заголовки столбцов');
   }
   return rows.slice(1).map((r, i) => {
+    if (old) r.splice(3, 0, '');
     const kind = KIND_BY_NAME[r[1]];
-    if (!kind || !r[3]) throw new Error(`Ошибка в operations.csv, строка ${i + 2}`);
-    const [date, , type, serial, city = '', client = '', comment = '', user = '', id = ''] = r;
-    return { date, kind, type, serial, city, client, comment, user, id };
+    if (!kind || !r[4]) throw new Error(`Ошибка в operations.csv, строка ${i + 2}`);
+    const [date, , type, model, serial, city = '', client = '', comment = '', user = '', id = ''] = r;
+    return { date, kind, type, model, serial, city, client, comment, user, id };
   });
 }
 
@@ -134,9 +169,11 @@ export function buildItems(ops) {
 }
 
 function applyOp(items, op) {
-  const history = items.get(op.serial)?.history ?? [];
+  const before = items.get(op.serial);
+  const history = before?.history ?? [];
+  const model = op.model || before?.model || findModel(op.serial)?.model || '';
   history.push(op);
-  items.set(op.serial, { serial: op.serial, type: op.type, kind: op.kind, last: op, history });
+  items.set(op.serial, { serial: op.serial, type: op.type, model, kind: op.kind, last: op, history });
 }
 
 /** Причина, по которой операцию нельзя провести, или null. */
@@ -165,7 +202,7 @@ export function mergeOps(journal, incoming) {
     if (ids.has(op.id)) continue;
     const reason = whyNot(items, op.kind, op.serial);
     if (reason) { rejected.push({ op, reason }); continue; }
-    const full = op.kind === 'accept' ? op : { ...op, type: items.get(op.serial).type };
+    const full = op.kind === 'accept' ? op : { ...op, type: items.get(op.serial).type, model: items.get(op.serial).model };
     applyOp(items, full);
     merged.push(full);
     added.push(full);
@@ -180,9 +217,21 @@ export function countStock(items) {
   return counts;
 }
 
+/** Сколько на складе по моделям: [[тип, модель, количество], …]. */
+export function countModels(items) {
+  const counts = new Map();
+  for (const it of items.values()) {
+    if (it.kind !== 'accept') continue;
+    const key = `${it.type}\n${it.model}`;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return [...counts].map(([k, n]) => [...k.split('\n'), n])
+    .sort((a, b) => TYPES.indexOf(a[0]) - TYPES.indexOf(b[0]) || a[1].localeCompare(b[1]));
+}
+
 export function itemsToCsv(items) {
   const rows = [...items.values()].map((it) =>
-    [it.serial, it.type, STATUS[it.kind], it.last.date, it.last.city, it.last.client, it.last.comment]);
+    [it.serial, it.type, it.model, STATUS[it.kind], it.last.date, it.last.city, it.last.client, it.last.comment]);
   return toCsv([ITEMS_HEADER, ...rows]);
 }
 
@@ -197,6 +246,10 @@ export function summaryMarkdown(items, date) {
 |---|---:|
 ${Object.entries(counts).map(([t, n]) => `| ${TYPES_PLURAL[t] ?? t} | ${n} |`).join('\n')}
 | **Всего** | **${total}** |
+
+| Модель | Товар | Количество |
+|---|---|---:|
+${countModels(items).map(([t, m, n]) => `| ${(m || 'Не указана').replace(/\|/g, '/')} | ${t} | ${n} |`).join('\n')}
 
 - [items.csv](items.csv): каждый серийный номер и где он сейчас
 - [operations.csv](operations.csv): журнал всех операций

@@ -1,4 +1,5 @@
-import { TYPES, TYPES_PLURAL, KINDS, STATUS, normalizeSerial, csvToJournal, journalToCsv, mergeOps, whyNot, rankCodes, countStock, localIso } from './core.js';
+import { TYPES, TYPES_PLURAL, KINDS, STATUS, normalizeSerial, csvToJournal, journalToCsv, mergeOps, whyNot, rankCodes, labelInfo, expandRange, findModel, countModels, countStock, localIso } from './core.js';
+import { MODELS, parseKnownSerial } from './models.js';
 import { createClient } from './github.js';
 import { startScanner, readPhoto, cameraError } from './scanner.js';
 
@@ -153,7 +154,7 @@ function home() {
 function operationScreen(kind) {
   const action = ACTIONS[kind];
   const draftKey = `draft.${kind}`;
-  const draft = { type: '', city: '', client: '', comment: '', serials: [], others: {}, ...store.get(draftKey, {}) };
+  const draft = { type: '', city: '', client: '', comment: '', serials: [], others: {}, model: '', models: {}, eans: {}, ...store.get(draftKey, {}) };
   // Коды, которые человек убрал из списка: не добавляем обратно, пока они остаются в кадре.
   const ignored = new Map();
   const IGNORE_MS = 3000;
@@ -171,14 +172,15 @@ function operationScreen(kind) {
   function render() {
     const n = draft.serials.length;
     list.replaceChildren(...draft.serials.map((s) => {
-      const type = kind !== 'accept' && items.get(s)?.type;
+      const about = kind === 'accept' ? modelOf(s) || 'Модель не определена' : [items.get(s)?.type, items.get(s)?.model].filter(Boolean).join(' · ');
       return h('li', { className: 'row' },
-        h('div', {}, h('div', { className: 'sn' }, s), type && h('div', { className: 'muted' }, type)),
+        h('div', {}, h('div', { className: 'sn' }, s), h('div', { className: 'muted' }, about)),
         draft.others[s]?.length > 0 && h('button', { className: 'x', 'aria-label': `Другой код вместо ${s}`, onclick: () => swap(s) }, 'Другой код'),
         h('button', { className: 'x', 'aria-label': `Убрать ${s}`, onclick: () => {
           for (const x of [s, ...(draft.others[s] ?? [])]) ignored.set(x, performance.now());
           draft.serials = draft.serials.filter((x) => x !== s);
           delete draft.others[s];
+          delete draft.eans[s];
           save(); render(); setNote('');
         } }, 'Убрать'));
     }));
@@ -186,7 +188,20 @@ function operationScreen(kind) {
     submit.disabled = !n;
   }
 
-  function add(serial) {
+  // Модель: определилась по этикетке, раньше принималась с таким же кодом или введена вручную.
+  const learnedEans = store.get('eanModels', {});
+  const learnedCodes = new Map();
+  for (const it of items.values()) {
+    const code = parseKnownSerial(it.serial)?.code;
+    if (code && it.model) learnedCodes.set(code, it.model);
+  }
+  const autoModel = (s) => {
+    const ean = draft.eans[s];
+    return findModel(s, ean)?.model || learnedEans[ean] || learnedCodes.get(parseKnownSerial(s)?.code) || '';
+  };
+  const modelOf = (s) => autoModel(s) || draft.model.trim();
+
+  function add(serial, ean) {
     if (draft.serials.includes(serial)) { setNote(`${serial} уже в списке`); return false; }
     const reason = whyNot(items, kind, serial);
     if (reason) {
@@ -196,9 +211,14 @@ function operationScreen(kind) {
       return false;
     }
     draft.serials.unshift(serial);
+    if (kind === 'accept') {
+      if (ean) draft.eans[serial] = ean;
+      const type = findModel(serial, ean)?.type;
+      if (type && !draft.type) setType(type);
+    }
     lastBad = '';
     save(); render(); beep(true);
-    setNote(`Добавлен ${serial}`);
+    setNote(`Добавлен ${[serial, kind === 'accept' && autoModel(serial)].filter(Boolean).join(', ')}`);
     return true;
   }
 
@@ -216,6 +236,8 @@ function operationScreen(kind) {
     delete draft.others[from];
     draft.serials = draft.serials.map((x) => (x === from ? to : x));
     draft.others[to] = others;
+    if (draft.eans[from]) draft.eans[to] = draft.eans[from];
+    delete draft.eans[from];
     notSerials.delete(to);
     save(); render();
     setNote(`Добавлен ${to}`);
@@ -228,11 +250,41 @@ function operationScreen(kind) {
     replace(serial, next);
   }
 
+  function addKnown(known, { ean, quantity, all, now, fromPhoto }) {
+    // Сначала по ошибке попал другой код этой же этикетки: заменяем его.
+    if (kind === 'accept' && draft.serials.includes(last.serial) && !parseKnownSerial(last.serial)
+      && last.score !== Infinity && now - last.at < 5000 && all.some((c) => c.serial === last.serial)) {
+      draft.serials = draft.serials.filter((x) => x !== last.serial);
+      delete draft.others[last.serial];
+      delete draft.eans[last.serial];
+    }
+    const serials = known.map((c) => c.serial);
+    const box = expandRange(serials, quantity);
+    // При отгрузке соседние коробки в кадре не трогаем, берём ту, на которую навели.
+    const targets = box ?? (kind === 'accept' ? serials : serials.filter((s) => !whyNot(items, kind, s)).slice(0, 1));
+    const fresh = (targets.length ? targets : serials.slice(0, 1)).filter((s) => !draft.serials.includes(s));
+    if (!fresh.length) {
+      if (fromPhoto) setNote('Этот номер уже в списке');
+      return;
+    }
+    if (box === null && kind !== 'accept' && serials.some((s) => draft.serials.includes(s))) return;
+    const good = fresh.filter((s) => !whyNot(items, kind, s));
+    if (!good.length) { add(fresh[0]); return; } // покажет причину
+    for (const s of good) add(s, ean);
+    last = { serial: good.at(-1), score: Infinity, at: now };
+    if (box) setNote(`Коробка, ${quantity} шт.: добавлено ${good.length}`);
+    else if (quantity > 1) setNote(`Добавлено ${good.length}, но в коробке ${quantity} шт. Покажите камере оба номера диапазона.`, true);
+  }
+
   function onCodes(codes, fromPhoto = false) {
     const now = performance.now();
     const all = rankCodes(codes, items.keys());
+    const { ean, quantity } = labelInfo(codes);
     if (!all.length) {
-      if (now - last.at > IGNORE_MS) setNote('Это код модели или ссылка, а не серийный номер. Наведите на код с подписью S/N.', true);
+      if (now - last.at < IGNORE_MS || !ean) return;
+      const model = findModel('', ean)?.model;
+      setNote(fromPhoto ? 'Серийный номер на снимке не читается. Снимите ближе, чтобы этикетка заняла весь кадр.'
+        : `${model ? `Вижу ${model}. ` : ''}Ищу серийный номер: наведите красную линию на его штрихкод и поднесите чуть ближе.`, fromPhoto);
       return;
     }
     const usable = all.filter(({ serial }) => {
@@ -240,7 +292,14 @@ function operationScreen(kind) {
       const active = now - ignored.get(serial) < IGNORE_MS;
       if (active) ignored.set(serial, now); else ignored.delete(serial);
       return !active;
-    }).filter(({ serial }) => kind !== 'accept' || !notSerials.has(serial));
+    }).filter(({ serial, known }) => kind !== 'accept' || known || !notSerials.has(serial));
+
+    // Номера по известному шаблону: сомнений нет, остальные коды этикетки не нужны.
+    const known = usable.filter((c) => c.known);
+    if (all.some((c) => c.known)) {
+      if (known.length) addKnown(known, { ean, quantity, all, now, fromPhoto });
+      return;
+    }
     const fresh = usable.filter(({ serial }) => !draft.serials.includes(serial));
 
     const listed = all.filter(({ serial }) => draft.serials.includes(serial)).map((c) => c.serial);
@@ -259,15 +318,23 @@ function operationScreen(kind) {
       return;
     }
     if (!fresh.length) {
-      if (fromPhoto) setNote('На снимке только код модели. Снимите код с подписью S/N.', true);
+      if (fromPhoto) setNote('На снимке нет нового серийного номера.', true);
       return;
     }
     // При отгрузке и списании подходит только номер, который есть на складе.
     const pick = (kind !== 'accept' && fresh.find((c) => !whyNot(items, kind, c.serial))) || fresh[0];
-    if (add(pick.serial)) {
+    if (add(pick.serial, ean)) {
       last = { ...pick, at: now };
       setOthers(pick.serial, fresh.map((c) => c.serial));
     }
+  }
+
+  function acceptDetails() {
+    const counts = {};
+    for (const s of draft.serials) { const m = modelOf(s) || 'модель не указана'; counts[m] = (counts[m] ?? 0) + 1; }
+    const odd = draft.serials.map((s) => findModel(s, draft.eans[s])?.type).find((t) => t && t !== draft.type);
+    return [`Вид товара: ${draft.type}`, ...Object.entries(counts).map(([m, n]) => `${m}: ${n} шт.`),
+      odd && `Внимание: в списке есть ${odd}, проверьте вид товара.`].filter(Boolean).join('\n');
   }
 
   function confirm() {
@@ -275,12 +342,13 @@ function operationScreen(kind) {
       : kind === 'ship' ? (!draft.city.trim() && 'Укажите город') || (!draft.client.trim() && 'Укажите клиента') : '';
     if (missing) { toast(missing); beep(false); scrollTo(0, 0); return; }
     const n = draft.serials.length;
-    const details = kind === 'accept' ? `Вид товара: ${draft.type}` : kind === 'ship' ? `${draft.city.trim()}, ${draft.client.trim()}` : 'Товар уйдёт с остатков.';
+    const details = kind === 'accept' ? acceptDetails() : kind === 'ship' ? `${draft.city.trim()}, ${draft.client.trim()}` : 'Товар уйдёт с остатков.';
     if (!window.confirm(`${action.title}: ${n} шт.\n${details}`)) return;
     const date = localIso();
     const ops = [...draft.serials].reverse().map((serial) => ({
       id: crypto.randomUUID(), date, kind, serial,
       type: kind === 'accept' ? draft.type : items.get(serial)?.type ?? '',
+      model: kind === 'accept' ? modelOf(serial) : items.get(serial)?.model ?? '',
       city: kind === 'ship' ? draft.city.trim() : '',
       client: kind === 'ship' ? draft.client.trim() : '',
       comment: draft.comment.trim(),
@@ -290,6 +358,8 @@ function operationScreen(kind) {
     if (kind === 'accept') {
       for (const other of Object.values(draft.others).flat()) if (!draft.serials.includes(other)) notSerials.add(other);
       store.set('notSerials', [...notSerials].slice(-1000));
+      for (const s of draft.serials) if (draft.eans[s] && modelOf(s)) learnedEans[draft.eans[s]] = modelOf(s);
+      store.set('eanModels', learnedEans);
     }
     store.del(draftKey);
     recompute();
@@ -302,14 +372,15 @@ function operationScreen(kind) {
   const field = (label, key, suggestions = []) => {
     const id = `dl-${key}`;
     return h('label', {}, label,
-      h('input', { value: draft[key], list: id, autocomplete: 'off', oninput: (e) => { draft[key] = e.target.value; save(); } }),
+      h('input', { value: draft[key], list: id, autocomplete: 'off', oninput: (e) => { draft[key] = e.target.value; save(); if (key === 'model') render(); } }),
       h('datalist', { id }, suggestions.map((v) => h('option', { value: v }))));
   };
   const used = (key) => [...new Set([...journal, ...queue()].reverse().map((o) => o[key]).filter(Boolean))].slice(0, 100);
-  const typeButtons = TYPES.map((t) => h('button', { 'aria-pressed': String(draft.type === t), onclick: () => {
+  const typeButtons = TYPES.map((t) => h('button', { 'aria-pressed': String(draft.type === t), onclick: () => setType(t) }, t));
+  function setType(t) {
     draft.type = t; save();
     typeButtons.forEach((b, i) => b.setAttribute('aria-pressed', String(TYPES[i] === t)));
-  } }, t));
+  }
 
   // Камера
   const video = h('video', { muted: true, playsInline: true, onclick: () => scanner?.focus() });
@@ -394,6 +465,7 @@ function operationScreen(kind) {
     h('div', { className: 'row' }, h('label', {}, 'Серийный номер вручную', manual),
       h('button', { className: 'plain', style: 'align-self:end;min-height:50px', onclick: addManual }, 'Добавить')),
     list,
+    kind === 'accept' && field('Модель, если не определилась сама', 'model', [...new Set([...MODELS.map((m) => m.model), ...used('model')])]),
     field(kind === 'writeoff' ? 'Причина списания (необязательно)' : 'Комментарий (необязательно)', 'comment'),
     submit);
   render();
@@ -406,6 +478,7 @@ function operationScreen(kind) {
 function stockScreen(type) {
   let status = 'accept', query = '';
   const list = h('ul');
+  const models = h('ul');
   const total = h('p', { className: 'muted', role: 'status' });
   const seg = (label, options, get, set) => {
     const buttons = options.map(([v, text]) => h('button', { 'aria-pressed': String(get() === v), onclick: () => {
@@ -417,19 +490,21 @@ function stockScreen(type) {
     const q = query.trim().toLowerCase(), qs = normalizeSerial(query);
     const found = [...items.values()].reverse().filter((it) =>
       (!type || it.type === type) && (!status || it.kind === status)
-      && (!q || it.serial.includes(qs) || `${it.last.city} ${it.last.client}`.toLowerCase().includes(q)));
+      && (!q || it.serial.includes(qs) || `${it.model} ${it.last.city} ${it.last.client}`.toLowerCase().includes(q)));
+    const byModel = status === 'accept' && !q ? countModels(items).filter(([t]) => !type || t === type) : [];
+    models.replaceChildren(...byModel.map(([t, m, n]) => h('li', { className: 'model' }, h('span', {}, m || `${t}, модель не указана`), h('b', {}, `${n} шт.`))));
     total.textContent = found.length > LIST_LIMIT ? `Найдено: ${found.length}, показаны первые ${LIST_LIMIT}` : `Найдено: ${found.length}`;
     list.replaceChildren(...found.slice(0, LIST_LIMIT).map((it) => h('li', {}, h('details', {},
       h('summary', {}, h('span', { className: 'sn' }, it.serial),
-        h('div', { className: 'muted' }, [it.type, STATUS[it.kind], it.last.city, it.last.client].filter(Boolean).join(' · '))),
+        h('div', { className: 'muted' }, [it.model || it.type, STATUS[it.kind], it.last.city, it.last.client].filter(Boolean).join(' · '))),
       h('div', { className: 'hist' }, it.history.map((o) =>
         h('p', { className: 'muted' }, [when(o.date), KINDS[o.kind], o.city, o.client, o.comment, o.user].filter(Boolean).join(' · '))))))));
   }
   show('stock', 'Остатки',
-    h('label', {}, 'Серийный номер, город или клиент', h('input', { type: 'search', oninput: (e) => { query = e.target.value; render(); } })),
+    h('label', {}, 'Серийный номер, модель, город или клиент', h('input', { type: 'search', oninput: (e) => { query = e.target.value; render(); } })),
     seg('Вид товара', [['', 'Все'], ...TYPES.map((t) => [t, TYPES_PLURAL[t]])], () => type, (v) => { type = v; }),
     seg('Статус', [['accept', 'На складе'], ['ship', 'Отгружены'], ['writeoff', 'Списаны'], ['', 'Все']], () => status, (v) => { status = v; }),
-    total, list);
+    models, total, list);
   render();
 }
 

@@ -1,11 +1,11 @@
 // Приложение открывается без интернета; новая версия подгружается в фоне и
 // начинает работать со следующего запуска.
 const CACHE = 'sklad-app-v1';
-const FILES = ['./', 'style.css', 'app.js', 'core.js', 'github.js', 'scanner.js', 'manifest.webmanifest',
+const FILES = ['./', 'style.css', 'app.js', 'core.js', 'models.js', 'github.js', 'scanner.js', 'manifest.webmanifest',
   'icon-192.png', 'icon-512.png', 'vendor/zxing-reader.js', 'vendor/zxing_reader.wasm'];
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES.map((f) => new Request(f, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (e) => {

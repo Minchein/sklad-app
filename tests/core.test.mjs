@@ -4,7 +4,7 @@ import * as c from '../docs/core.js';
 
 let n = 0;
 const op = (kind, serial, extra = {}) => ({
-  id: `id${++n}`, date: '2026-12-22T10:00:00+03:00', kind, serial, type: kind === 'accept' ? 'ИБП' : '',
+  id: `id${++n}`, date: '2026-12-22T10:00:00+03:00', kind, serial, type: kind === 'accept' ? 'ИБП' : '', model: '',
   city: '', client: '', comment: '', user: '', ...extra,
 });
 
@@ -21,7 +21,7 @@ test('журнал переживает запись в CSV и чтение', ()
 
 test('испорченный журнал не читается молча', () => {
   assert.throws(() => c.csvToJournal('a,b\n1,2\n'), /заголовки/);
-  assert.throws(() => c.csvToJournal(c.journalToCsv([]) + 'x,Непонятно,ИБП,1\n'), /строка 2/);
+  assert.throws(() => c.csvToJournal(c.journalToCsv([]) + 'x,Непонятно,ИБП,,1\n'), /строка 2/);
 });
 
 test('приём, отгрузка, списание и возврат', () => {
@@ -73,4 +73,33 @@ test('из нескольких кодов выбирается серийный
   assert.equal(top(['B0C1D2E3F4A5', '1P20XW001RT', 'PF3ABCDE']), 'PF3ABCDE');
   assert.equal(top(['AB1234567', 'XK77-1'], ['QW55-9']), 'AB1234567');
   assert.equal(top(['AB1234567', { text: '7XK2J53', format: 'Code39', aimed: true }], ['8YL3K64']), '7XK2J53');
+});
+
+test('журнал первой версии без модели читается', () => {
+  const [o] = c.csvToJournal('Дата,Операция,Тип,Серийный номер,Город,Клиент,Комментарий,Сотрудник,ID\nd,Приём,ИБП,2601011961234L,,,,Иван,7\n');
+  assert.deepEqual([o.model, o.serial, o.user, o.id], ['', '2601011961234L', 'Иван', '7']);
+  assert.equal(c.buildItems([o]).get(o.serial).model, 'PTL-2K-LCD');
+});
+
+test('модель: по EAN, по номеру, сохраняется при отгрузке', () => {
+  assert.equal(c.findModel('2601012961234L').model, 'PTL-3K-LCD');
+  assert.equal(c.findModel('ZZ12345', '6901102013018').model, 'PT-1K-LCD');
+  assert.equal(c.findModel('ZZ12345'), null);
+  const r = c.mergeOps([], [op('accept', 'ZZ12345', { model: 'X-5' }), op('ship', 'ZZ12345')]);
+  assert.equal(r.journal[1].model, 'X-5');
+  assert.deepEqual(c.countModels(c.mergeOps([], [op('accept', '2601011961234L'), op('accept', 'Q1234')]).items), [['ИБП', '', 1], ['ИБП', 'PTL-2K-LCD', 1]]);
+});
+
+test('этикетка: цвет и количество не серийные номера, шаблон важнее всего', () => {
+  const codes = [['1', 'Code128'], ['BLACK', 'Code128'], ['4870207652045', 'EAN13']].map(([text, format]) => ({ text, format, aimed: true }));
+  assert.deepEqual(c.rankCodes(codes), []);
+  assert.deepEqual(c.labelInfo(codes), { ean: '4870207652045', quantity: 1 });
+  assert.equal(c.rankCodes([{ text: 'AS2134567890', format: 'Code128', aimed: true }, { text: '2601011961234L', format: 'Code128' }])[0].serial, '2601011961234L');
+});
+
+test('диапазон номеров на коробке', () => {
+  assert.deepEqual(c.expandRange(['2601011460012L', '2601011460009L'], 4), ['2601011460009L', '2601011460010L', '2601011460011L', '2601011460012L']);
+  assert.equal(c.expandRange(['2601011460009L', '2601011460012L'], 2), null);
+  assert.equal(c.expandRange(['2601011460009L', '2601011960010L'], 2), null);
+  assert.equal(c.expandRange(['2601011460009L'], 2), null);
 });

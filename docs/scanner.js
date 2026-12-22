@@ -1,5 +1,6 @@
 // Камера и распознавание штрихкодов (ZXing, работает и без интернета).
 /* global ZXingWASM */
+import { parseKnownSerial } from './models.js';
 
 // Все распространённые форматы. EAN/UPC читаются, чтобы подсказать, что это код модели.
 const FORMATS = ['Code128', 'Code39', 'Code93', 'Codabar', 'ITF', 'DataBar', 'EAN13', 'EAN8', 'UPCA', 'UPCE',
@@ -22,24 +23,57 @@ const READ_OPTIONS = { formats: FORMATS, tryHarder: true, maxNumberOfSymbols: 12
 const WEAK = /^(ITF|Codabar)/;
 function codesOf(results, aimY) {
   return results
-    .filter((r) => r.isValid && r.text.trim().length >= (WEAK.test(r.format) ? 6 : 4))
+    .filter((r) => r.isValid && (r.text.trim().length >= (WEAK.test(r.format) ? 6 : 4)
+      || (r.format === 'Code128' && /^\d{1,3}$/.test(r.text)))) // количество штук в коробке
     .map((r) => {
       const ys = Object.values(r.position).filter((p) => typeof p === 'object').map((p) => p.y);
       return { text: r.text, format: r.format, aimed: aimY != null && Math.min(...ys) <= aimY && Math.max(...ys) >= aimY };
     });
 }
 
+// Мелкие коды читаются не с первого раза, поэтому кадр пробуем в разных вариантах.
+// В красном канале картон и жёлтая упаковочная лента почти белые и не мешают.
+const VARIANTS = [
+  { red: true, turn: 0 }, { red: true, turn: -4 }, { red: false, turn: 0 }, { red: true, turn: 4 },
+];
+const PHOTO_VARIANTS = [...VARIANTS, { red: false, turn: -4 }, { red: true, turn: -8 }, { red: true, turn: 8 }];
+
+/** Рисует часть картинки в нужном размере и повороте. crop: [x, y, ширина, высота]. */
+function prepare(canvas, source, crop, scale, { red, turn }) {
+  const [x, y, w, h] = crop;
+  canvas.width = Math.round(w * scale);
+  canvas.height = Math.round(h * scale);
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  ctx.imageSmoothingQuality = 'high';
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.translate(canvas.width / 2, canvas.height / 2);
+  ctx.rotate(turn * Math.PI / 180);
+  ctx.drawImage(source, x, y, w, h, -canvas.width / 2, -canvas.height / 2, canvas.width, canvas.height);
+  const image = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  if (red) {
+    const d = image.data;
+    for (let i = 0; i < d.length; i += 4) d[i + 1] = d[i + 2] = d[i];
+  }
+  return image;
+}
+
 /** Распознаёт коды на снимке, сделанном обычной камерой телефона. */
 export async function readPhoto(file) {
   const bitmap = await createImageBitmap(file);
-  const scale = Math.min(1, 3000 / Math.max(bitmap.width, bitmap.height));
+  const scale = Math.min(2, 2800 / Math.max(bitmap.width, bitmap.height));
   const canvas = document.createElement('canvas');
-  canvas.width = Math.round(bitmap.width * scale);
-  canvas.height = Math.round(bitmap.height * scale);
-  const ctx = canvas.getContext('2d');
-  ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  const found = new Map();
+  for (const variant of PHOTO_VARIANTS) {
+    const image = prepare(canvas, bitmap, [0, 0, bitmap.width, bitmap.height], scale, variant);
+    for (const c of codesOf(await ZXingWASM.readBarcodes(image, READ_OPTIONS))) found.set(`${c.format} ${c.text}`, c);
+    const all = [...found.values()];
+    const known = all.filter((c) => parseKnownSerial(c.text)).length;
+    const pieces = Number(all.find((c) => /^\d{1,3}$/.test(c.text))?.text ?? 0);
+    if (pieces && known >= Math.min(pieces, 2)) break; // этикетка прочитана целиком
+  }
   bitmap.close();
-  return codesOf(await ZXingWASM.readBarcodes(ctx.getImageData(0, 0, canvas.width, canvas.height), READ_OPTIONS));
+  return [...found.values()];
 }
 
 async function openCamera(deviceId) {
@@ -62,6 +96,8 @@ export async function startScanner(video, onCodes, onError, deviceId) {
   let stopped = false;
   let seen = new Map();
   let since = 0;
+  let frames = 0;
+  let firstFrame = 0;
 
   const stop = () => { stopped = true; stream.getTracks().forEach((t) => t.stop()); video.srcObject = null; };
   video.srcObject = stream;
@@ -95,7 +131,6 @@ export async function startScanner(video, onCodes, onError, deviceId) {
     .map((d) => d.deviceId);
 
   const canvas = document.createElement('canvas');
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
 
   async function scanFrame() {
     const { videoWidth: vw, videoHeight: vh, clientWidth: cw, clientHeight: ch } = video;
@@ -103,20 +138,21 @@ export async function startScanner(video, onCodes, onError, deviceId) {
     // Читаем только то, что человек видит на экране (object-fit: cover обрезает края).
     const scale = Math.max(cw / vw, ch / vh);
     const w = Math.round(cw / scale), h = Math.round(ch / scale);
-    canvas.width = w; canvas.height = h;
-    ctx.drawImage(video, (vw - w) / 2, (vh - h) / 2, w, h, 0, 0, w, h);
-    const results = await ZXingWASM.readBarcodes(ctx.getImageData(0, 0, w, h), READ_OPTIONS);
+    const zoomIn = Math.min(2, Math.max(1, 1600 / w));
+    const image = prepare(canvas, video, [(vw - w) / 2, (vh - h) / 2, w, h], zoomIn, VARIANTS[frames++ % VARIANTS.length]);
+    const results = await ZXingWASM.readBarcodes(image, READ_OPTIONS);
     if (stopped) return;
     const now = performance.now();
-    for (const c of codesOf(results, h / 2)) {
+    for (const c of codesOf(results, image.height / 2)) {
       const key = `${c.format} ${c.text}`;
       const old = seen.get(key);
       seen.set(key, { ...c, aimed: c.aimed || !!old?.aimed, hits: (old?.hits ?? 0) + 1 });
     }
     if (!seen.size) return;
-    since ||= now;
-    if (now - since < SETTLE_MS) return;
-    const stable = [...seen.values()].filter((c) => c.hits >= 2);
+    if (!since) { since = now; firstFrame = frames; }
+    // Ждём, пока кадр будет проверен во всех вариантах.
+    if (now - since < SETTLE_MS || frames - firstFrame < VARIANTS.length) return;
+    const stable = [...seen.values()].filter((c) => c.hits >= 2 || parseKnownSerial(c.text));
     seen = new Map(); since = 0;
     if (stable.length) onCodes(stable);
   }
