@@ -6,16 +6,19 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https://api.github.com; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="robots" content="noindex">
-<meta name="theme-color" content="#17324d">
-<title>Склад</title>
+<meta name="theme-color" content="#f1f2f4" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0e1013" media="(prefers-color-scheme: dark)">
+<title>SM Склад</title>
+<link rel="preload" href="fonts/onest-cyrillic.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="icon" href="icon-192.png">
-<link rel="apple-touch-icon" href="icon-192.png">
-<meta name="apple-mobile-web-app-title" content="Склад">
+<link rel="icon" href="icon-sm-192.png">
+<link rel="apple-touch-icon" href="icon-sm-192.png">
+<meta name="apple-mobile-web-app-title" content="SM Склад">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <div id="app"></div>
+<dialog id="sheet" aria-labelledby="sheet-title"></dialog>
 <div id="toast" role="status" aria-live="polite"></div>
 <noscript>Для работы приложения нужен JavaScript.</noscript>
 <script src="vendor/zxing-reader.js"></script>

@@ -1,5 +1,6 @@
 import { TYPES, TYPES_PLURAL, KINDS, STATUS, normalizeSerial, csvToJournal, journalToCsv, mergeOps, whyNot, rankCodes, labelInfo, expandRange, findModel, countModels, countStock, localIso } from './core.js';
 import { MODELS, parseKnownSerial } from './models.js';
+import { icon, logo } from './icons.js';
 import { createClient } from './github.js';
 import { startScanner, readPhoto, cameraError } from './scanner.js';
 
@@ -72,16 +73,33 @@ function beep(ok) {
     o.stop(audio.currentTime + (ok ? 0.1 : 0.3));
   } catch { /* звук необязателен */ }
 }
+/** Окно подтверждения снизу экрана. Возвращает true, если человек согласился. */
+const sheet = document.getElementById('sheet');
+function ask({ title, lines, ok, tone }) {
+  return new Promise((resolve) => {
+    sheet.replaceChildren(
+      h('h2', { id: 'sheet-title' }, title),
+      h('div', { className: 'lines' }, lines.filter(Boolean).map((l) => h('p', {}, l))),
+      h('button', { className: `big submit ${tone}`, onclick: () => sheet.close('ok') }, ok),
+      h('button', { className: 'plain', onclick: () => sheet.close() }, 'Отмена'));
+    sheet.returnValue = '';
+    sheet.onclose = () => resolve(sheet.returnValue === 'ok');
+    sheet.onclick = (e) => { if (e.target === sheet) sheet.close(); };
+    sheet.showModal();
+  });
+}
 function show(name, title, ...content) {
   cleanup?.();
   cleanup = null;
+  if (sheet.open) sheet.close();
   screen = name;
   app.replaceChildren(
     h('header', {},
-      name !== 'home' && settings && h('button', { className: 'back', onclick: goBack }, '‹ Назад'),
+      name === 'home' ? logo()
+        : settings && h('button', { className: 'round', 'aria-label': 'Назад', onclick: goBack }, icon('back')),
       h('h1', {}, title),
-      name === 'home' && h('button', { onclick: () => go(settingsScreen) }, 'Настройки')),
-    h('main', {}, ...content));
+      name === 'home' && h('button', { className: 'round', 'aria-label': 'Настройки', onclick: () => go(settingsScreen) }, icon('settings'))),
+    h('main', { className: name }, ...content));
   scrollTo(0, 0);
 }
 // Системная кнопка «Назад» возвращает на главный экран, а не закрывает приложение.
@@ -131,23 +149,27 @@ function home() {
   const waiting = queue().length;
   const rejected = store.get('rejected', []);
   const syncedAt = store.get('syncedAt', '');
-  let status = syncedAt ? `Сохранено в базе, ${when(syncedAt)}` : 'База ещё не загружена';
-  if (waiting) status = `Ждут отправки в базу: ${waiting} шт.`;
-  if (syncing) status = 'Обмен с базой…';
+  const total = Object.values(counts).reduce((a, b) => a + b, 0);
+  let status = syncedAt ? `Сохранено в базе, ${when(syncedAt)}` : 'База ещё не загружена', state = syncedAt ? 'ok' : 'wait';
+  if (waiting) { status = `Ждут отправки в базу: ${waiting} шт.`; state = 'wait'; }
+  if (syncError) state = 'fail';
+  if (syncing) { status = 'Обмен с базой…'; state = 'busy'; }
 
   show('home', 'Склад',
-    h('div', { className: 'counts' }, TYPES.map((t) =>
-      h('button', { onclick: () => go(stockScreen, t) }, h('b', {}, counts[t]), h('span', {}, TYPES_PLURAL[t])))),
+    h('section', { className: 'hero' },
+      h('button', { className: 'total', onclick: () => go(stockScreen, '') }, h('span', {}, 'На складе'), h('b', {}, total)),
+      h('div', { className: 'counts' }, TYPES.map((t) =>
+        h('button', { onclick: () => go(stockScreen, t) }, h('b', {}, counts[t]), h('span', {}, TYPES_PLURAL[t]))))),
     rejected.length > 0 && h('div', { className: 'alert', role: 'alert' },
       h('b', {}, 'Не записано в базу'),
       rejected.map(({ op, reason }) => h('p', {}, `${KINDS[op.kind]}, ${op.serial}: ${reason}`)),
       h('button', { className: 'plain', onclick: () => { store.del('rejected'); home(); } }, 'Понятно')),
-    Object.entries(ACTIONS).map(([kind, a]) =>
-      h('button', { className: `big ${kind}`, onclick: () => go(operationScreen, kind) }, a.title)),
-    h('button', { className: 'plain', onclick: () => go(stockScreen, '') }, 'Поиск и остатки'),
-    h('div', { className: 'row' },
+    h('div', { className: 'actions' }, Object.entries(ACTIONS).map(([kind, a]) =>
+      h('button', { className: `tile ${kind}`, onclick: () => go(operationScreen, kind) }, h('i', {}, icon(kind)), a.title))),
+    h('button', { className: 'plain wide', onclick: () => go(stockScreen, '') }, icon('search'), 'Поиск и остатки', icon('next')),
+    h('div', { className: `sync ${state}` },
       h('div', {}, h('p', { className: 'muted' }, status), syncError && h('p', { className: 'note bad' }, syncError)),
-      h('button', { className: 'plain', onclick: sync, disabled: syncing }, 'Обновить')));
+      h('button', { className: 'round', 'aria-label': 'Обновить', onclick: sync, disabled: syncing }, icon('refresh'))));
 }
 
 // ---------- Приём, отгрузка, списание ----------
@@ -182,7 +204,7 @@ function operationScreen(kind) {
           delete draft.others[s];
           delete draft.eans[s];
           save(); render(); setNote('');
-        } }, 'Убрать'));
+        } }, icon('close')));
     }));
     submit.textContent = n ? `${action.verb}: ${n} шт.` : 'Отсканируйте товар';
     submit.disabled = !n;
@@ -217,7 +239,7 @@ function operationScreen(kind) {
       if (type && !draft.type) setType(type);
     }
     lastBad = '';
-    save(); render(); beep(true);
+    save(); render(); beep(true); flash();
     setNote(`Добавлен ${[serial, kind === 'accept' && autoModel(serial)].filter(Boolean).join(', ')}`);
     return true;
   }
@@ -284,7 +306,7 @@ function operationScreen(kind) {
       if (now - last.at < IGNORE_MS || !ean) return;
       const model = findModel('', ean)?.model;
       setNote(fromPhoto ? 'Серийный номер на снимке не читается. Снимите ближе, чтобы этикетка заняла весь кадр.'
-        : `${model ? `Вижу ${model}. ` : ''}Ищу серийный номер: наведите красную линию на его штрихкод и поднесите чуть ближе.`, fromPhoto);
+        : `${model ? `Вижу ${model}. ` : ''}Ищу серийный номер: наведите линию на его штрихкод и поднесите чуть ближе.`, fromPhoto);
       return;
     }
     const usable = all.filter(({ serial }) => {
@@ -333,17 +355,17 @@ function operationScreen(kind) {
     const counts = {};
     for (const s of draft.serials) { const m = modelOf(s) || 'модель не указана'; counts[m] = (counts[m] ?? 0) + 1; }
     const odd = draft.serials.map((s) => findModel(s, draft.eans[s])?.type).find((t) => t && t !== draft.type);
-    return [`Вид товара: ${draft.type}`, ...Object.entries(counts).map(([m, n]) => `${m}: ${n} шт.`),
-      odd && `Внимание: в списке есть ${odd}, проверьте вид товара.`].filter(Boolean).join('\n');
+    return [draft.type, ...Object.entries(counts).map(([m, n]) => `${m}: ${n} шт.`),
+      odd && `Внимание: в списке есть ${odd}, проверьте вид товара.`];
   }
 
-  function confirm() {
+  async function confirm() {
     const missing = kind === 'accept' ? !draft.type && 'Выберите вид товара'
       : kind === 'ship' ? (!draft.city.trim() && 'Укажите город') || (!draft.client.trim() && 'Укажите клиента') : '';
     if (missing) { toast(missing); beep(false); scrollTo(0, 0); return; }
     const n = draft.serials.length;
-    const details = kind === 'accept' ? acceptDetails() : kind === 'ship' ? `${draft.city.trim()}, ${draft.client.trim()}` : 'Товар уйдёт с остатков.';
-    if (!window.confirm(`${action.title}: ${n} шт.\n${details}`)) return;
+    const details = kind === 'accept' ? acceptDetails() : kind === 'ship' ? [draft.city.trim(), draft.client.trim()] : ['Товар уйдёт с остатков.'];
+    if (!await ask({ title: `${action.verb} ${n} шт.?`, lines: [...details, draft.comment.trim()], ok: action.verb, tone: kind }) || closed) return;
     const date = localIso();
     const ops = [...draft.serials].reverse().map((serial) => ({
       id: crypto.randomUUID(), date, kind, serial,
@@ -376,7 +398,7 @@ function operationScreen(kind) {
       h('datalist', { id }, suggestions.map((v) => h('option', { value: v }))));
   };
   const used = (key) => [...new Set([...journal, ...queue()].reverse().map((o) => o[key]).filter(Boolean))].slice(0, 100);
-  const typeButtons = TYPES.map((t) => h('button', { 'aria-pressed': String(draft.type === t), onclick: () => setType(t) }, t));
+  const typeButtons = TYPES.map((t) => h('button', { 'aria-pressed': String(draft.type === t), onclick: () => setType(t) }, icon(t), h('span', {}, t)));
   function setType(t) {
     draft.type = t; save();
     typeButtons.forEach((b, i) => b.setAttribute('aria-pressed', String(TYPES[i] === t)));
@@ -387,6 +409,11 @@ function operationScreen(kind) {
   const tools = h('div', { className: 'tools' });
   const camMsg = h('div', { className: 'msg' }, 'Включаю камеру…');
   const camera = h('div', { className: 'camera off' }, video, camMsg, tools);
+  const flash = () => {
+    camera.classList.remove('hit');
+    void camera.offsetWidth; // перезапускает анимацию
+    camera.classList.add('hit');
+  };
   const fail = (text) => { camMsg.textContent = text; camMsg.hidden = false; camera.classList.add('off'); };
   async function startCamera() {
     try {
@@ -455,19 +482,18 @@ function operationScreen(kind) {
   }
 
   show(kind, action.title,
-    kind === 'accept' && h('div', { className: 'seg', role: 'group', 'aria-label': 'Вид товара' }, typeButtons),
+    kind === 'accept' && h('div', { className: 'seg types', role: 'group', 'aria-label': 'Вид товара' }, typeButtons),
     kind === 'ship' && field('Город', 'city', used('city')),
     kind === 'ship' && field('Клиент', 'client', used('client')),
     camera,
-    h('p', { className: 'muted' }, 'Наведите красную линию на серийный номер с 20–30 см. Нажмите на изображение, если оно мутное.'),
-    photo, h('button', { className: 'plain', onclick: () => photo.click() }, 'Не читается? Сфотографировать'),
-    note,
+    h('p', { className: 'muted hint' }, 'Наведите линию на серийный номер с 20–30 см. Если мутно, нажмите на изображение.'),
+    note, list,
+    photo, h('button', { className: 'plain', onclick: () => photo.click() }, icon('photo'), 'Не читается? Сфотографировать'),
     h('div', { className: 'row' }, h('label', {}, 'Серийный номер вручную', manual),
-      h('button', { className: 'plain', style: 'align-self:end;min-height:50px', onclick: addManual }, 'Добавить')),
-    list,
+      h('button', { className: 'plain end', onclick: addManual }, 'Добавить')),
     kind === 'accept' && field('Модель, если не определилась сама', 'model', [...new Set([...MODELS.map((m) => m.model), ...used('model')])]),
     field(kind === 'writeoff' ? 'Причина списания (необязательно)' : 'Комментарий (необязательно)', 'comment'),
-    submit);
+    h('div', { className: 'dock' }, submit));
   render();
   document.addEventListener('visibilitychange', onVisible);
   cleanup = () => { closed = true; stopCamera(); document.removeEventListener('visibilitychange', onVisible); };
@@ -484,7 +510,7 @@ function stockScreen(type) {
     const buttons = options.map(([v, text]) => h('button', { 'aria-pressed': String(get() === v), onclick: () => {
       set(v); buttons.forEach((b, i) => b.setAttribute('aria-pressed', String(options[i][0] === v))); render();
     } }, text));
-    return h('div', { className: 'seg four', role: 'group', 'aria-label': label }, buttons);
+    return h('div', { className: 'chips', role: 'group', 'aria-label': label }, buttons);
   };
   function render() {
     const q = query.trim().toLowerCase(), qs = normalizeSerial(query);
@@ -501,7 +527,7 @@ function stockScreen(type) {
         h('p', { className: 'muted' }, [when(o.date), KINDS[o.kind], o.city, o.client, o.comment, o.user].filter(Boolean).join(' · '))))))));
   }
   show('stock', 'Остатки',
-    h('label', {}, 'Серийный номер, модель, город или клиент', h('input', { type: 'search', oninput: (e) => { query = e.target.value; render(); } })),
+    h('label', { className: 'find' }, 'Серийный номер, модель, город или клиент', h('input', { type: 'search', oninput: (e) => { query = e.target.value; render(); } })),
     seg('Вид товара', [['', 'Все'], ...TYPES.map((t) => [t, TYPES_PLURAL[t]])], () => type, (v) => { type = v; }),
     seg('Статус', [['accept', 'На складе'], ['ship', 'Отгружены'], ['writeoff', 'Списаны'], ['', 'Все']], () => status, (v) => { status = v; }),
     models, total, list);
@@ -515,7 +541,7 @@ function settingsScreen() {
   const token = h('input', { type: 'password', value: s.token ?? '', placeholder: 'github_pat_…', autocomplete: 'off' });
   const user = h('input', { value: s.user ?? '', autocomplete: 'off' });
   const note = h('p', { className: 'note bad', role: 'alert' });
-  const button = h('button', { className: 'big submit navy', onclick: async () => {
+  const button = h('button', { className: 'big submit ink', onclick: async () => {
     const next = {
       repo: repo.value.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/(\.git)?\/*$/, ''),
       token: token.value.trim(), user: user.value.trim(),
@@ -528,7 +554,7 @@ function settingsScreen() {
     note.textContent = '';
     try {
       const info = await createClient(next).info();
-      if (!info.private && !window.confirm('Этот репозиторий открыт всем в интернете: серийные номера и клиенты будут видны посторонним. Всё равно использовать?')) return;
+      if (!info.private && !await ask({ title: 'Репозиторий открыт всем', lines: ['Серийные номера и клиенты будут видны посторонним в интернете. Лучше сделать его закрытым (Private).'], ok: 'Всё равно использовать', tone: 'writeoff' })) return;
       if (moved) { journal = []; await saveJournal(); store.del('syncedAt'); recompute(); }
       settings = next;
       store.set('settings', settings);
@@ -542,7 +568,8 @@ function settingsScreen() {
     }
   } }, 'Проверить и сохранить');
 
-  show('settings', 'Настройки',
+  show('settings', settings ? 'Настройки' : '',
+    !settings && h('div', { className: 'welcome' }, logo(), h('h2', {}, 'Склад'), h('p', { className: 'muted' }, 'Подключите базу, чтобы начать учёт.')),
     h('label', {}, 'Репозиторий с базой', repo),
     h('label', {}, 'Токен GitHub', token),
     h('label', {}, 'Ваше имя (попадёт в журнал)', user),
