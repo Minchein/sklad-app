@@ -64,15 +64,12 @@ li + li { border-top: 1px solid var(--line); }
 li.row { padding: 4px 4px 4px 14px; }
 .sn { font-family: ui-monospace, monospace; font-size: 16px; overflow-wrap: anywhere; }
 li button.x { background: none; border: 0; min-height: 48px; padding: 0 12px; color: var(--link); }
-li label { display: flex; align-items: center; gap: 12px; padding: 12px 14px; color: var(--text); }
-li input { width: 24px; height: 24px; margin: 0; flex: none; }
 details summary { padding: 12px 14px; cursor: pointer; }
 details .hist { padding: 0 14px 12px; }
 details .hist p + p { margin-top: 6px; }
 
 .alert { background: var(--bad-bg); color: var(--bad); border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 8px; }
 .alert .plain { color: var(--text); align-self: start; }
-.panel { background: var(--card); border: 2px solid var(--navy); border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
 a { color: var(--link); }
 ol { margin: 0; padding-left: 22px; } ol li + li { border: 0; margin-top: 6px; }
 

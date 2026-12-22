@@ -1,4 +1,4 @@
-import { TYPES, TYPES_PLURAL, KINDS, STATUS, normalizeSerial, csvToJournal, journalToCsv, mergeOps, whyNot, countStock, localIso } from './core.js';
+import { TYPES, TYPES_PLURAL, KINDS, STATUS, normalizeSerial, csvToJournal, journalToCsv, mergeOps, whyNot, rankCodes, countStock, localIso } from './core.js';
 import { createClient } from './github.js';
 import { startScanner, readPhoto, cameraError } from './scanner.js';
 
@@ -153,15 +153,19 @@ function home() {
 function operationScreen(kind) {
   const action = ACTIONS[kind];
   const draftKey = `draft.${kind}`;
-  const draft = { type: '', city: '', client: '', comment: '', serials: [], ...store.get(draftKey, {}) };
-  const ignored = new Set(); // коды с этикетки, которые человек не выбрал (модель, MAC и т. п.)
+  const draft = { type: '', city: '', client: '', comment: '', serials: [], others: {}, ...store.get(draftKey, {}) };
+  // Коды, которые человек убрал из списка: не добавляем обратно, пока они остаются в кадре.
+  const ignored = new Map();
+  const IGNORE_MS = 3000;
+  // Коды моделей и прочее с уже принятых коробок: это точно не серийные номера.
+  const notSerials = new Set(store.get('notSerials', []));
+  let last = { serial: '', score: 0, at: -Infinity };
   let scanner = null, closed = false, lastBad = '';
   const save = () => store.set(draftKey, draft);
 
   const note = h('p', { className: 'note', role: 'status' });
   const setNote = (text, bad) => { note.textContent = text; note.className = `note${bad ? ' bad' : ''}`; };
   const list = h('ul');
-  const chooser = h('div', { className: 'panel', hidden: true });
   const submit = h('button', { className: `big submit ${kind}`, onclick: confirm });
 
   function render() {
@@ -170,10 +174,11 @@ function operationScreen(kind) {
       const type = kind !== 'accept' && items.get(s)?.type;
       return h('li', { className: 'row' },
         h('div', {}, h('div', { className: 'sn' }, s), type && h('div', { className: 'muted' }, type)),
+        draft.others[s]?.length > 0 && h('button', { className: 'x', 'aria-label': `Другой код вместо ${s}`, onclick: () => swap(s) }, 'Другой код'),
         h('button', { className: 'x', 'aria-label': `Убрать ${s}`, onclick: () => {
+          for (const x of [s, ...(draft.others[s] ?? [])]) ignored.set(x, performance.now());
           draft.serials = draft.serials.filter((x) => x !== s);
-          ignored.clear();
-          ignored.add(s); // иначе камера тут же добавит его обратно
+          delete draft.others[s];
           save(); render(); setNote('');
         } }, 'Убрать'));
     }));
@@ -197,37 +202,72 @@ function operationScreen(kind) {
     return true;
   }
 
-  function onCodes(raw) {
-    const all = [...new Set(raw.map(normalizeSerial))].filter(Boolean);
-    const codes = all.filter((s) => !ignored.has(s) && !draft.serials.includes(s));
-    if (!codes.length) return;
-    // При отгрузке и списании подходят только номера, которые есть на складе.
-    const fit = codes.filter((s) => !whyNot(items, kind, s));
-    // Товар из кадра уже в списке, остальное на этикетке: модель и прочие коды.
-    if (kind !== 'accept' && !fit.length && all.length > codes.length) return;
-    if (codes.length === 1) add(codes[0]);
-    else if (kind !== 'accept' && fit.length === 1) add(fit[0]);
-    else if (kind !== 'accept' && !fit.length) { setNote(`Нет на складе: ${codes.join(', ')}`, true); if (lastBad !== codes.join()) beep(false); lastBad = codes.join(); }
-    else choose(kind === 'accept' ? codes : fit);
+  // Запоминает остальные коды с той же этикетки, чтобы выбор можно было исправить одним нажатием.
+  function setOthers(serial, codes) {
+    if (kind !== 'accept') return;
+    const others = [...new Set([...(draft.others[serial] ?? []), ...codes])].filter((x) => !draft.serials.includes(x) && !whyNot(items, kind, x));
+    if (others.length === (draft.others[serial]?.length ?? 0)) return;
+    draft.others[serial] = others;
+    save(); render();
   }
 
-  function choose(codes) {
-    scanner?.pause();
-    beep(true);
-    const close = () => { chooser.hidden = true; scanner?.resume(); };
-    const boxes = codes.map((s) => h('input', { type: 'checkbox', value: s, onchange: () => { ok.disabled = !boxes.some((b) => b.checked); } }));
-    const ok = h('button', { className: 'big submit navy', disabled: true, onclick: () => {
-      for (const b of boxes) if (b.checked) add(b.value); else ignored.add(b.value);
-      close();
-    } }, 'Добавить выбранные');
-    chooser.replaceChildren(
-      h('h2', {}, 'В кадре несколько кодов. Где серийный номер?'),
-      h('p', { className: 'muted' }, 'Обычно он подписан S/N или Serial.'),
-      h('ul', {}, codes.map((s, i) => h('li', {}, h('label', {}, boxes[i], h('span', { className: 'sn' }, s))))),
-      ok,
-      h('button', { className: 'plain', onclick: close }, 'Сканировать заново'));
-    chooser.hidden = false;
-    chooser.scrollIntoView({ block: 'nearest' });
+  function replace(from, to) {
+    const others = [...(draft.others[from] ?? []).filter((x) => x !== to), from];
+    delete draft.others[from];
+    draft.serials = draft.serials.map((x) => (x === from ? to : x));
+    draft.others[to] = others;
+    notSerials.delete(to);
+    save(); render();
+    setNote(`Добавлен ${to}`);
+  }
+
+  function swap(serial) {
+    const next = draft.others[serial].find((x) => !draft.serials.includes(x) && !whyNot(items, kind, x));
+    if (!next) return;
+    last = { serial: next, score: Infinity, at: performance.now() }; // выбор человека не меняем
+    replace(serial, next);
+  }
+
+  function onCodes(codes, fromPhoto = false) {
+    const now = performance.now();
+    const all = rankCodes(codes, items.keys());
+    if (!all.length) {
+      if (now - last.at > IGNORE_MS) setNote('Это код модели или ссылка, а не серийный номер. Наведите на код с подписью S/N.', true);
+      return;
+    }
+    const usable = all.filter(({ serial }) => {
+      if (fromPhoto || !ignored.has(serial)) return true;
+      const active = now - ignored.get(serial) < IGNORE_MS;
+      if (active) ignored.set(serial, now); else ignored.delete(serial);
+      return !active;
+    }).filter(({ serial }) => kind !== 'accept' || !notSerials.has(serial));
+    const fresh = usable.filter(({ serial }) => !draft.serials.includes(serial));
+
+    const listed = all.filter(({ serial }) => draft.serials.includes(serial)).map((c) => c.serial);
+    if (listed.length) {
+      // Эта коробка уже добавлена. Если с первого взгляда попал не лучший код, исправляем.
+      const better = fresh.find((c) => c.score > last.score && !whyNot(items, kind, c.serial));
+      if (kind === 'accept' && better && listed.includes(last.serial) && now - last.at < 5000) {
+        setOthers(last.serial, fresh.map((c) => c.serial));
+        replace(last.serial, better.serial);
+        last = { ...better, at: last.at };
+        beep(true);
+      } else if (listed.length === 1) {
+        setOthers(listed[0], fresh.map((c) => c.serial));
+        if (fromPhoto) setNote('Этот номер уже в списке');
+      }
+      return;
+    }
+    if (!fresh.length) {
+      if (fromPhoto) setNote('На снимке только код модели. Снимите код с подписью S/N.', true);
+      return;
+    }
+    // При отгрузке и списании подходит только номер, который есть на складе.
+    const pick = (kind !== 'accept' && fresh.find((c) => !whyNot(items, kind, c.serial))) || fresh[0];
+    if (add(pick.serial)) {
+      last = { ...pick, at: now };
+      setOthers(pick.serial, fresh.map((c) => c.serial));
+    }
   }
 
   function confirm() {
@@ -247,6 +287,10 @@ function operationScreen(kind) {
       user: settings.user ?? '',
     }));
     store.set('queue', [...queue(), ...ops]);
+    if (kind === 'accept') {
+      for (const other of Object.values(draft.others).flat()) if (!draft.serials.includes(other)) notSerials.add(other);
+      store.set('notSerials', [...notSerials].slice(-1000));
+    }
     store.del(draftKey);
     recompute();
     goBack();
@@ -278,7 +322,6 @@ function operationScreen(kind) {
       const s = await startScanner(video, onCodes, fail, store.get('camera', ''));
       if (closed || document.hidden) { s.stop(); return; }
       scanner = s;
-      if (!chooser.hidden) s.pause();
       camMsg.hidden = true;
       camera.classList.remove('off');
       if (s.zooms.length > 1) {
@@ -320,10 +363,8 @@ function operationScreen(kind) {
       const codes = await readPhoto(file);
       if (closed) return;
       setNote('');
-      ignored.clear();
       if (!codes.length) { setNote('На снимке не найден штрихкод. Снимите этикетку ближе и ровнее.', true); beep(false); }
-      else if (codes.every((c) => draft.serials.includes(normalizeSerial(c)))) setNote('Этот номер уже в списке');
-      else onCodes(codes);
+      else onCodes(codes, true);
     } catch (e) {
       console.error(e);
       setNote('Не удалось прочитать снимок', true);
@@ -337,6 +378,7 @@ function operationScreen(kind) {
     const s = normalizeSerial(manual.value);
     if (!s) return;
     ignored.delete(s);
+    notSerials.delete(s);
     lastBad = '';
     if (add(s)) manual.value = '';
   }
@@ -346,9 +388,9 @@ function operationScreen(kind) {
     kind === 'ship' && field('Город', 'city', used('city')),
     kind === 'ship' && field('Клиент', 'client', used('client')),
     camera,
-    h('p', { className: 'muted' }, 'Держите телефон в 20–30 см от этикетки. Нажмите на изображение, чтобы навести резкость.'),
+    h('p', { className: 'muted' }, 'Наведите красную линию на серийный номер с 20–30 см. Нажмите на изображение, если оно мутное.'),
     photo, h('button', { className: 'plain', onclick: () => photo.click() }, 'Не читается? Сфотографировать'),
-    note, chooser,
+    note,
     h('div', { className: 'row' }, h('label', {}, 'Серийный номер вручную', manual),
       h('button', { className: 'plain', style: 'align-self:end;min-height:50px', onclick: addManual }, 'Добавить')),
     list,

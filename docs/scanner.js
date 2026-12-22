@@ -1,10 +1,10 @@
 // Камера и распознавание штрихкодов (ZXing, работает и без интернета).
 /* global ZXingWASM */
 
-// Только форматы, в которых пишут серийные номера. EAN/UPC (код модели в магазине)
-// намеренно не читаются, чтобы не попасть в базу вместо серийного номера.
-const FORMATS = ['Code128', 'Code39', 'Code93'];
-const SETTLE_MS = 450; // ждём, пока распознаются все коды этикетки
+// Все распространённые форматы. EAN/UPC читаются, чтобы подсказать, что это код модели.
+const FORMATS = ['Code128', 'Code39', 'Code93', 'Codabar', 'ITF', 'DataBar', 'EAN13', 'EAN8', 'UPCA', 'UPCE',
+  'QRCode', 'MicroQRCode', 'RMQRCode', 'DataMatrix', 'Aztec', 'PDF417', 'MicroPDF417'];
+const SETTLE_MS = 600; // ждём, пока распознаются все коды этикетки
 
 ZXingWASM.prepareZXingModule({
   overrides: { locateFile: (path, prefix) => (path.endsWith('.wasm') ? new URL('vendor/zxing_reader.wasm', import.meta.url).href : prefix + path) },
@@ -18,7 +18,16 @@ export function cameraError(e) {
 }
 
 const READ_OPTIONS = { formats: FORMATS, tryHarder: true, maxNumberOfSymbols: 12 };
-const textsOf = (results) => results.filter((r) => r.isValid && r.text.trim().length >= 4).map((r) => r.text);
+// У этих форматов нет надёжной контрольной суммы: короткие совпадения бывают ложными.
+const WEAK = /^(ITF|Codabar)/;
+function codesOf(results, aimY) {
+  return results
+    .filter((r) => r.isValid && r.text.trim().length >= (WEAK.test(r.format) ? 6 : 4))
+    .map((r) => {
+      const ys = Object.values(r.position).filter((p) => typeof p === 'object').map((p) => p.y);
+      return { text: r.text, format: r.format, aimed: aimY != null && Math.min(...ys) <= aimY && Math.max(...ys) >= aimY };
+    });
+}
 
 /** Распознаёт коды на снимке, сделанном обычной камерой телефона. */
 export async function readPhoto(file) {
@@ -30,7 +39,7 @@ export async function readPhoto(file) {
   const ctx = canvas.getContext('2d');
   ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
   bitmap.close();
-  return textsOf(await ZXingWASM.readBarcodes(ctx.getImageData(0, 0, canvas.width, canvas.height), READ_OPTIONS));
+  return codesOf(await ZXingWASM.readBarcodes(ctx.getImageData(0, 0, canvas.width, canvas.height), READ_OPTIONS));
 }
 
 async function openCamera(deviceId) {
@@ -51,7 +60,6 @@ export async function startScanner(video, onCodes, onError, deviceId) {
   const stream = await openCamera(deviceId);
   const track = stream.getVideoTracks()[0];
   let stopped = false;
-  let paused = false;
   let seen = new Map();
   let since = 0;
 
@@ -98,13 +106,17 @@ export async function startScanner(video, onCodes, onError, deviceId) {
     canvas.width = w; canvas.height = h;
     ctx.drawImage(video, (vw - w) / 2, (vh - h) / 2, w, h, 0, 0, w, h);
     const results = await ZXingWASM.readBarcodes(ctx.getImageData(0, 0, w, h), READ_OPTIONS);
-    if (stopped || paused) return;
+    if (stopped) return;
     const now = performance.now();
-    for (const text of textsOf(results)) seen.set(text, (seen.get(text) ?? 0) + 1);
+    for (const c of codesOf(results, h / 2)) {
+      const key = `${c.format} ${c.text}`;
+      const old = seen.get(key);
+      seen.set(key, { ...c, aimed: c.aimed || !!old?.aimed, hits: (old?.hits ?? 0) + 1 });
+    }
     if (!seen.size) return;
     since ||= now;
     if (now - since < SETTLE_MS) return;
-    const stable = [...seen].filter(([, hits]) => hits >= 2).map(([text]) => text);
+    const stable = [...seen.values()].filter((c) => c.hits >= 2);
     seen = new Map(); since = 0;
     if (stable.length) onCodes(stable);
   }
@@ -113,7 +125,7 @@ export async function startScanner(video, onCodes, onError, deviceId) {
     let failures = 0;
     while (!stopped) {
       try {
-        if (!paused) await scanFrame();
+        await scanFrame();
         failures = 0;
       } catch (e) {
         console.error(e);
@@ -125,8 +137,6 @@ export async function startScanner(video, onCodes, onError, deviceId) {
 
   return {
     stop,
-    pause() { paused = true; },
-    resume() { paused = false; seen = new Map(); since = 0; },
     focus,
     hasTorch: !!caps.torch,
     torch: (on) => tune({ torch: on }),

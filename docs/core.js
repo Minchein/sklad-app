@@ -20,6 +20,65 @@ export function normalizeSerial(raw) {
     .replace(/[АВСЕНКМОРТХУ]/g, (c) => LOOKALIKES[c]);
 }
 
+const LABELLED = /(?:^|[^A-Z0-9])(?:S\/N|SN|SERIAL(?:[ _-]?(?:NUMBER|NO))?)\.?(?:\s*[:=#]\s*|\s+)([A-Z0-9][A-Z0-9\-\/.]{3,39})/i;
+const MAC = /^(?:[0-9A-F]{12}|[0-9A-F]{2}(?:[:-][0-9A-F]{2}){5})$/;
+
+/** Контрольная цифра товарных кодов GTIN (EAN, UPC, ITF-14). */
+function isGtin(s) {
+  if (!/^(\d{8}|\d{12,14})$/.test(s)) return false;
+  const sum = [...s].reverse().reduce((a, d, i) => a + d * (i % 2 ? 3 : 1), 0);
+  return sum % 10 === 0;
+}
+
+/**
+ * Достаёт серийный номер из содержимого кода любого типа и оценивает, насколько он
+ * похож на серийный. null, если это заведомо не он (код модели, ссылка, описание).
+ */
+export function readSerial({ text, format = '' }) {
+  if (/^(EAN|UPC|ISBN)/i.test(format)) return null; // одинаков у всех товаров одной модели
+  let raw = String(text).trim();
+  if (/^Codabar/i.test(format)) raw = raw.replace(/^[A-D](.+)[A-D]$/i, '$1'); // служебные буквы начала и конца
+  const gs1 = raw.match(/\(21\)([^()\u001d]+)/); // GS1: поле 21 и есть серийный номер
+  if (gs1) return { serial: normalizeSerial(gs1[1]), score: 10 };
+  if (/^\(0[12]\)\d{14}/.test(raw)) return null;
+  const labelled = raw.match(LABELLED);
+  if (labelled) return { serial: normalizeSerial(labelled[1]), score: 10 };
+  if (/:\/\/|www\.|[;|\n\r{}?&=]/i.test(raw) || raw.length > 40 || /^(P\/N|PN|MAC|MODEL|EAN)\s*[:=#]/i.test(raw)) return null;
+  const s = normalizeSerial(raw);
+  if (s.length < 4 || (/^ITF/i.test(format) && isGtin(s))) return null;
+
+  let score = 0;
+  if (s.length < 6) score -= 3;
+  else if (s.length < 8) score -= 1;
+  else if (s.length <= 24) score += 2;
+  const digits = s.replace(/\D/g, '').length;
+  if (digits >= 5) score += 2;
+  if (!digits) score -= 4;
+  if (/\d{4}$/.test(s)) score += 1;
+  if (/[^A-Z0-9-]/.test(s)) score -= 2;
+  if (s.includes('-')) score -= 1;
+  if (/^1P/.test(s)) score -= 4; // так помечают код детали
+  if (MAC.test(s) && /[A-F:]/.test(s)) score -= 6;
+  if (isGtin(s)) score -= 3;
+  return { serial: s, score };
+}
+
+const shape = (s) => s.replace(/\d/g, '9').replace(/[A-Z]/g, 'A');
+
+/** Серийные номера из кадра, самый вероятный первым. known: номера, уже принятые раньше. */
+export function rankCodes(codes, known = []) {
+  const shapes = new Set([...known].map(shape));
+  const best = new Map();
+  for (const code of codes) {
+    const r = readSerial(code);
+    if (!r?.serial) continue;
+    if (shapes.has(shape(r.serial))) r.score += 4;
+    if (code.aimed) r.score += 3; // человек навёл на этот код линию
+    if (!(best.get(r.serial)?.score >= r.score)) best.set(r.serial, r);
+  }
+  return [...best.values()].sort((a, b) => b.score - a.score);
+}
+
 export function toCsv(rows) {
   return rows
     .map((r) => r.map((v) => {

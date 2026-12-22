@@ -119,11 +119,12 @@ await page.getByLabel('Ваше имя').fill('Иван');
 await page.getByRole('button', { name: 'Проверить и сохранить' }).click();
 await saved(page);
 await page.getByRole('button', { name: 'Принять товар' }).click();
-await page.getByText('В кадре несколько кодов').waitFor();
-assert.equal(await page.getByRole('checkbox').count(), 2, 'EAN не должен предлагаться');
-await shot(page, 'choose');
-await page.getByLabel('AS2134567890').check();
-await page.getByRole('button', { name: 'Добавить выбранные' }).click();
+await page.getByRole('button', { name: 'Убрать AS2134567890' }).waitFor();
+await page.getByRole('button', { name: 'Другой код' }).click();
+await page.getByRole('button', { name: 'Убрать SMT1500I' }).waitFor();
+await page.waitForTimeout(1500);
+await page.getByRole('button', { name: 'Другой код' }).click(); // выбор человека сам не меняется
+await page.getByRole('button', { name: 'Убрать AS2134567890' }).waitFor();
 await page.waitForTimeout(1500);
 assert.equal(await page.locator('.sn:visible').count(), 1, 'невыбранный код не добавляется сам');
 for (const s of ['mon-001', 'mon-002']) {
@@ -228,11 +229,29 @@ assert.equal(await page.evaluate(() => localStorage.getItem('sklad.camera')), '"
 await page.locator('input[type=file]').setInputFiles(join(tmp, 'b.png'));
 await page.getByText('Этот номер уже в списке').waitFor();
 await page.locator('input[type=file]').setInputFiles(join(tmp, 'a.png'));
-await page.getByText('В кадре несколько кодов').waitFor();
-await page.getByRole('button', { name: 'Сканировать заново' }).click();
+await page.getByRole('button', { name: 'Убрать AS2134567890' }).waitFor(); // возврат отгруженного
 await page.getByRole('button', { name: 'Убрать CN0V7G2H' }).click();
+await page.getByRole('button', { name: 'Убрать AS2134567890' }).click();
 await page.waitForTimeout(1500);
 await page.getByRole('button', { name: 'Отсканируйте товар' }).waitFor();
+assert.deepEqual(page.errors, []);
+// Снимки с кодами разных типов: номер находится без вопросов
+const TYPES_TO_READ = [['Code93', 'QA9300123'], ['Codabar', 'A9300456123B'], ['ITF', '9300456129'], ['QRCode', 'https://x.ru/?sn=QR9300123'], ['DataMatrix', 'DM9300123'], ['Aztec', 'AZ9300123'], ['PDF417', 'S/N: PD9300123']];
+const photos = [];
+const maker = await chromium.launch();
+for (const [format, text] of TYPES_TO_READ) {
+  const svg = (await writeBarcode(text, { format, scale: 4 })).svg;
+  const p = await maker.newPage({ viewport: { width: 1000, height: 600 } });
+  await p.setContent(`<body style="margin:0;background:#fff;display:grid;place-items:center;height:100vh"><div style="transform:rotate(4deg)">${svg}</div>`);
+  photos.push([format, text, await p.screenshot()]);
+}
+await maker.close();
+for (const [format, text, buffer] of photos) {
+  await page.locator('input[type=file]').setInputFiles({ name: 'p.png', mimeType: 'image/png', buffer });
+  const want = text.replace(/^.*(sn=|S\/N: )/, '').replace(/^A(\d+)B$/, '$1');
+  await page.getByRole('button', { name: `Убрать ${want}` }).waitFor({ timeout: 5000 }).catch(() => assert.fail(`${format} не прочитан`));
+}
+await shot(page, 'types');
 assert.deepEqual(page.errors, []);
 await browser.close();
 server.close();
