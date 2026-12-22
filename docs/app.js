@@ -1,6 +1,6 @@
 import { TYPES, TYPES_PLURAL, KINDS, STATUS, normalizeSerial, csvToJournal, journalToCsv, mergeOps, whyNot, countStock, localIso } from './core.js';
 import { createClient } from './github.js';
-import { startScanner, cameraError } from './scanner.js';
+import { startScanner, readPhoto, cameraError } from './scanner.js';
 
 const app = document.getElementById('app');
 const LIST_LIMIT = 200;
@@ -268,33 +268,69 @@ function operationScreen(kind) {
   } }, t));
 
   // Камера
-  const video = h('video', { muted: true, playsInline: true });
+  const video = h('video', { muted: true, playsInline: true, onclick: () => scanner?.focus() });
+  const tools = h('div', { className: 'tools' });
   const camMsg = h('div', { className: 'msg' }, 'Включаю камеру…');
-  const camera = h('div', { className: 'camera off' }, video, camMsg);
+  const camera = h('div', { className: 'camera off' }, video, camMsg, tools);
   const fail = (text) => { camMsg.textContent = text; camMsg.hidden = false; camera.classList.add('off'); };
   async function startCamera() {
     try {
-      const s = await startScanner(video, onCodes, fail);
+      const s = await startScanner(video, onCodes, fail, store.get('camera', ''));
       if (closed || document.hidden) { s.stop(); return; }
       scanner = s;
       if (!chooser.hidden) s.pause();
       camMsg.hidden = true;
       camera.classList.remove('off');
+      if (s.zooms.length > 1) {
+        tools.append(h('button', { 'aria-label': 'Увеличение', onclick: async (e) => {
+          const b = e.currentTarget;
+          const next = s.zooms[(s.zooms.indexOf(s.zoom) + 1) % s.zooms.length];
+          try { await s.setZoom(next); b.textContent = `${next}×`; } catch { toast('Увеличение недоступно'); }
+        } }, `${s.zoom}×`));
+      }
+      if (s.nextCamera) {
+        tools.append(h('button', { onclick: () => {
+          store.set('camera', s.nextCamera);
+          stopCamera();
+          startCamera();
+        } }, 'Другая камера'));
+      }
       if (s.hasTorch) {
         let on = false;
-        camera.append(h('button', { className: 'torch', onclick: async (e) => {
+        tools.append(h('button', { onclick: async (e) => {
           const b = e.currentTarget;
-          try { await s.torch(!on); on = !on; b.textContent = on ? 'Выключить свет' : 'Включить свет'; } catch { toast('Фонарик недоступен'); }
-        } }, 'Включить свет'));
+          try { await s.torch(!on); on = !on; b.textContent = on ? 'Выключить свет' : 'Свет'; } catch { toast('Фонарик недоступен'); }
+        } }, 'Свет'));
       }
     } catch (e) {
       console.error(e);
       fail(cameraError(e));
     }
   }
-  const stopCamera = () => { scanner?.stop(); scanner = null; camera.querySelector('.torch')?.remove(); };
+  const stopCamera = () => { scanner?.stop(); scanner = null; tools.replaceChildren(); };
   // iPhone останавливает камеру, когда приложение свёрнуто.
   const onVisible = () => { stopCamera(); if (!document.hidden) startCamera(); };
+
+  // Запасной путь: снимок обычной камерой телефона, у неё всегда есть автофокус.
+  const photo = h('input', { type: 'file', accept: 'image/*', capture: 'environment', hidden: true, onchange: async () => {
+    const file = photo.files[0];
+    if (!file) return;
+    setNote('Читаю снимок…');
+    try {
+      const codes = await readPhoto(file);
+      if (closed) return;
+      setNote('');
+      ignored.clear();
+      if (!codes.length) { setNote('На снимке не найден штрихкод. Снимите этикетку ближе и ровнее.', true); beep(false); }
+      else if (codes.every((c) => draft.serials.includes(normalizeSerial(c)))) setNote('Этот номер уже в списке');
+      else onCodes(codes);
+    } catch (e) {
+      console.error(e);
+      setNote('Не удалось прочитать снимок', true);
+    } finally {
+      photo.value = '';
+    }
+  } });
 
   const manual = h('input', { autocapitalize: 'characters', autocomplete: 'off', spellcheck: false, enterKeyHint: 'done', onkeydown: (e) => { if (e.key === 'Enter') addManual(); } });
   function addManual() {
@@ -309,7 +345,10 @@ function operationScreen(kind) {
     kind === 'accept' && h('div', { className: 'seg', role: 'group', 'aria-label': 'Вид товара' }, typeButtons),
     kind === 'ship' && field('Город', 'city', used('city')),
     kind === 'ship' && field('Клиент', 'client', used('client')),
-    camera, note, chooser,
+    camera,
+    h('p', { className: 'muted' }, 'Держите телефон в 20–30 см от этикетки. Нажмите на изображение, чтобы навести резкость.'),
+    photo, h('button', { className: 'plain', onclick: () => photo.click() }, 'Не читается? Сфотографировать'),
+    note, chooser,
     h('div', { className: 'row' }, h('label', {}, 'Серийный номер вручную', manual),
       h('button', { className: 'plain', style: 'align-self:end;min-height:50px', onclick: addManual }, 'Добавить')),
     list,

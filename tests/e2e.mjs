@@ -199,9 +199,37 @@ await browser.close();
 
 // 4. Второй телефон: одиночный код добавляется сам, база подгружается
 ({ page, browser } = await phone(boxB));
+// Телефон с двумя задними камерами, автофокусом, увеличением и фонариком
+await page.addInitScript(() => {
+  window.applied = [];
+  const P = MediaStreamTrack.prototype;
+  P.getCapabilities = () => ({ focusMode: ['continuous', 'single-shot'], zoom: { min: 1, max: 8 }, torch: true });
+  P.applyConstraints = async (c) => { window.applied.push(c.advanced[0]); };
+  const real = MediaDevices.prototype.enumerateDevices;
+  MediaDevices.prototype.enumerateDevices = async function () {
+    return [...await real.call(this), { kind: 'videoinput', deviceId: 'second', label: 'camera 2, facing back' }, { kind: 'videoinput', deviceId: 'f', label: 'camera 1, facing front' }];
+  };
+});
+await page.reload();
 await saved(page);
 await page.getByRole('button', { name: 'Принять товар' }).click();
 await page.getByText('Добавлен CN0V7G2H').waitFor();
+await page.locator('video').click();
+await page.getByRole('button', { name: 'Увеличение' }).click();
+await page.getByRole('button', { name: 'Свет' }).click();
+await page.getByRole('button', { name: 'Выключить свет' }).waitFor();
+assert.deepEqual(await page.evaluate(() => window.applied), [
+  { focusMode: 'continuous', zoom: 2 }, { focusMode: 'single-shot', zoom: 2 },
+  { focusMode: 'single-shot', zoom: 3 }, { focusMode: 'single-shot', zoom: 3, torch: true }]);
+await shot(page, 'camera');
+await page.getByRole('button', { name: 'Другая камера' }).click();
+await page.getByRole('button', { name: 'Свет', exact: true }).waitFor(); // камеры second нет, взята обычная
+assert.equal(await page.evaluate(() => localStorage.getItem('sklad.camera')), '"second"');
+await page.locator('input[type=file]').setInputFiles(join(tmp, 'b.png'));
+await page.getByText('Этот номер уже в списке').waitFor();
+await page.locator('input[type=file]').setInputFiles(join(tmp, 'a.png'));
+await page.getByText('В кадре несколько кодов').waitFor();
+await page.getByRole('button', { name: 'Сканировать заново' }).click();
 await page.getByRole('button', { name: 'Убрать CN0V7G2H' }).click();
 await page.waitForTimeout(1500);
 await page.getByRole('button', { name: 'Отсканируйте товар' }).waitFor();
