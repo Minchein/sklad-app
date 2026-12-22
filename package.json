@@ -1,0 +1,12 @@
+{
+  "name": "sklad",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/core.test.mjs",
+    "e2e": "node tests/e2e.mjs"
+  },
+  "devDependencies": {
+    "zxing-wasm": "^3.1.9"
+  }
+}
